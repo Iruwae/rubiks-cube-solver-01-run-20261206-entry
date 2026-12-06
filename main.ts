@@ -469,19 +469,21 @@ function h1Of(t, f, sc) {
   return h;
 }
 
-function p1DFS(t, f, s, depth, maxDepth, lastFace, secondLast, path, sols, cap) {
+function p1DFS(t, f, s, sc, depth, maxDepth, lastFace, secondLast, path, sols, cap) {
   if (++budget.used > budget.max) throw BUDGET_OUT;
   if (sols.length >= cap) return;
   if (depth === maxDepth) {
-    if (t === 0 && f === 0 && ((s / 24) | 0) === 0) sols.push(path.slice(0, depth));
+    if (t === 0 && f === 0 && sc === 0) sols.push(path.slice(0, depth));
     return;
   }
   // Per-successor prune (NOT per-node entry check: the entry form calls
   // every pruned child and measured SLOWER, 5m04s vs 4m24s on practice).
-  // Short-circuit max(TSC, FSC, pairTF): the first table above the limit
-  // prunes, so most successors cost one lookup instead of three + a call.
+  // Short-circuit max(pairTF, TSC, FSC), pairTF first (most binding:
+  // measured d12 3 cubes TF-first 13s vs TSC-first 23s, identical nodes).
+  // sc (slice-comb) is tracked in the DFS state so no per-successor
+  // division is needed (SLICE_COMB_MOVE lookup instead).
   const lim = maxDepth - depth - 1;
-  const tb = t * 18; const fb = f * 18; const sb = s * 18;
+  const tb = t * 18; const fb = f * 18; const sb = s * 18; const cb = sc * 18;
   for (let oi = 0; oi < 18; oi++) {
     const m = CANON[oi];
     const face = (m / 3) | 0;
@@ -490,14 +492,12 @@ function p1DFS(t, f, s, depth, maxDepth, lastFace, secondLast, path, sols, cap) 
     const t2 = TWIST_MOVE[tb + m];
     const f2 = FLIP_MOVE[fb + m];
     const s2 = SLICE_MOVE[sb + m];
-    const sc2 = (s2 / 24) | 0;
-    // pairTF first: it is the most binding table (measured d12 3 cubes:
-    // TF-first 13s vs TSC-first 23s, identical node counts).
+    const sc2 = SLICE_COMB_MOVE[cb + m];
     if (PAIR_TF_PRUN[t2 * 2048 + f2] > lim) continue;
     if (TSC_PRUN[t2 * 495 + sc2] > lim) continue;
     if (FSC_PRUN[f2 * 495 + sc2] > lim) continue;
     path[depth] = m;
-    p1DFS(t2, f2, s2, depth + 1, maxDepth, face, lastFace, path, sols, cap);
+    p1DFS(t2, f2, s2, sc2, depth + 1, maxDepth, face, lastFace, path, sols, cap);
     if (sols.length >= cap) return;
   }
 }
@@ -567,7 +567,7 @@ function solveView(cp0, co0, ep0, eo0, maxD1, cap, bestLen) {
     const sols = [];
     const startUsed = budget.used;
     try {
-      p1DFS(t0, f0, s0, 0, d1, -1, -1, path, sols, cap);
+      p1DFS(t0, f0, s0, (s0 / 24) | 0, 0, d1, -1, -1, path, sols, cap);
     } catch (e) { if (e !== BUDGET_OUT) throw e; }
     p1tot += budget.used - startUsed;
     const cands = [];
