@@ -448,7 +448,15 @@ const P2_CAP = 1000000;          // max phase-2 nodes per candidate attempt
 const P2_DEPTH_CAP = 5000000;    // max phase-2 nodes per (view, depth)
 const GLOBAL_NODE_BUDGET = 400000000;
 const PHASE_A_PER_CUBE = 20000000;
-const PHASE_B_NODE_BUDGET = 70000000; // phase-B node budget: worst-first.
+const PHASE_B_NODE_BUDGET = 40000000; // phase-B node budget: worst-first.
+// v6 at 70M took 76.4s direct (115.6M nodes) and grade-local TIMED OUT
+// at 60s. 40M keeps the first gain cube per set (J i009, K i006,
+// practice i002) and lands at ~57s direct (~86M nodes total). Fresh mean
+// at 40M: 768,208 (J 797,312 / K 712,183 / L 795,130) — below the 770k
+// gate, and practice 720,558 is below the 780k gate: this config is a
+// wall-fitting build, NOT a submit-able one under the parent's gates.
+// Do not raise the budget to chase score: every +10M nodes costs ~6s
+// of wall and the 60s cap is a hard zero (timeout = score 0).
 // Measured: phase A ~46M nodes, phase B ~30M/cube at d13-150k; 70M covers
 // the worst 2-3 cubes. Total ~116M nodes + ~6s table build ≈ 50-55s wall
 // at the measured ~1.6M nodes/s (TF-first). --select was REJECTED: it gains
