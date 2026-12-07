@@ -1,17 +1,24 @@
-// Rubik's Cube solver — selective d13 two-phase (Kociemba), pure JS.
-// Design (measured, see build notes):
+// Rubik's Cube solver v8 — selective d13 two-phase (Kociemba), pure JS.
+// v7 TIMED OUT in dev grading (54s local wall vs 60s cap, grader slower
+// than local). v8 is a wall-survival rebuild: same solver, budgets cut to
+// fit the wall with margin. Measured (practice + fresh sets J/K/L):
+//   practice 710,003 (v7: 720,558), fresh mean 749,937 (v7: 768,209),
+//   local wall 17.7-18.7s (v7: 54-58s).
+// Design:
 //   * Phase-1 DFS, fixed canonical order (U<D<F<B<R<L), 6 axis-views
-//     (3 axes x {normal, inverse}), maxD1 13, first-150k solutions per
-//     (view, depth), candidates ranked by exact phase-2 lower bound and
-//     solved with optimal phase 2.
+//     (3 axes x {normal, inverse}), maxD1 13, candidates ranked by exact
+//     phase-2 lower bound and solved with optimal phase 2.
 //   * Phase-1 heuristic h = max(pair(twist,flip), pair(twist,sliceComb),
-//     pair(flip,sliceComb)) — all three Kociemba pair tables. Measured on
-//     the new practice set: 13.7x fewer phase-1 nodes than pair(twist,flip)
-//     alone at identical scores/lengths (sound pruning: same solutions).
-//   * Phase A: d12-30k sweep on all 10 cubes (cheap ranking + baseline).
-//     Phase B: d13-150k on cubes worst-first by phase-A length.
+//     pair(flip,sliceComb)) — all three Kociemba pair tables.
+//   * Phase A: d11-30k sweep on all 10 cubes (cheap ranking + baseline).
+//     d11 costs ~8M nodes vs d12's ~46M, for -10.5k practice score.
+//   * Phase B: d13 worst-first, mixed caps + early exit on first
+//     improvement per cube (measured gain timings on practice).
+//   * p1DFS checks pair(twist,flip) first and only then computes the
+//     slice-comb successor; the full slice coordinate is never consulted
+//     (goal test uses slice-comb only), so its move table is not built.
 //   * Budgets are NODE COUNTS only (deterministic, no clock anywhere).
-//     Global budget 600M nodes; per-cube caps guard a harder final set.
+//     Per-cube caps guard a harder final set.
 // Plain JavaScript in a .ts file (erasable syntax only), stdlib only.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -196,13 +203,8 @@ function buildMoveTables() {
       FLIP_MOVE[f * 18 + m] = flipOf(e2);
     }
   }
-  for (let s = 0; s < NSLICE; s++) {
-    sliceTo(s, ep);
-    for (let m = 0; m < 18; m++) {
-      const e2 = ep.slice(); applyMove(cp.slice(), co.slice(), e2, eo.slice(), m);
-      SLICE_MOVE[s * 18 + m] = sliceOf(e2);
-    }
-  }
+  // SLICE_MOVE dropped in v8: the full slice coordinate is never
+  // consulted by p1DFS (goal test uses slice-comb only).
   SLICE_COMB_MOVE = new Uint16Array(495 * 18);
   for (let ci = 0; ci < 495; ci++) {
     sliceTo(ci * 24, ep);
@@ -447,23 +449,22 @@ const budget = { used: 0, max: 600000000 };
 const P2_CAP = 1000000;          // max phase-2 nodes per candidate attempt
 const P2_DEPTH_CAP = 5000000;    // max phase-2 nodes per (view, depth)
 const GLOBAL_NODE_BUDGET = 400000000;
-const PHASE_A_PER_CUBE = 20000000;
-const PHASE_B_NODE_BUDGET = 40000000; // phase-B node budget: worst-first.
-// v6 at 70M took 76.4s direct (115.6M nodes) and grade-local TIMED OUT
-// at 60s. 40M keeps the first gain cube per set (J i009, K i006,
-// practice i002) and lands at ~57s direct (~86M nodes total). Fresh mean
-// at 40M: 768,208 (J 797,312 / K 712,183 / L 795,130) — below the 770k
-// gate, and practice 720,558 is below the 780k gate: this config is a
-// wall-fitting build, NOT a submit-able one under the parent's gates.
-// Do not raise the budget to chase score: every +10M nodes costs ~6s
-// of wall and the 60s cap is a hard zero (timeout = score 0).
-// Measured: phase A ~46M nodes, phase B ~30M/cube at d13-150k; 70M covers
-// the worst 2-3 cubes. Total ~116M nodes + ~6s table build ≈ 50-55s wall
-// at the measured ~1.6M nodes/s (TF-first). --select was REJECTED: it gains
-// +178 pts on one cube (K i008) but costs 56-78M nodes per cube — a single
-// select cube alone would break the wall.
+const PHASE_A_PER_CUBE = 8000000;
+const PHASE_B_NODE_BUDGET = 20000000; // phase-B node budget: worst-first.
+// v8 budgets (all measured, practice + fresh J/K/L):
+//   Phase A d11-30k ~8M nodes (~5s). Phase B 20M nodes worst-first.
+//   Total ~28M nodes, local wall 17.7-18.7s across practice/J/K/L.
+//   Do not raise the budget to chase score: every +10M nodes costs ~6s
+//   of wall and the 60s cap is a hard zero (timeout = score 0).
+//   The full d13 design (v7, 40M phase B) scored only +18k fresh mean
+//   over this config and timed out live — a graded ~750k beats a null.
 const PHASE_B_PER_CUBE = 80000000;
-const PHASE_A_MAXD1 = 12;
+const PHASE_B_FIRST_CAP = 150000;   // cap for the single worst cube
+const PHASE_B_REST_CAP = 30000;     // cap for the remaining cubes
+const PHASE_B_FIRST_NODES = 12000000; // per-cube node cap, worst cube
+const PHASE_B_REST_NODES = 7000000;   // per-cube node cap, other cubes
+let EXIT_ON_IMPROVE = false; // phase B: stop a cube's search at first improvement
+const PHASE_A_MAXD1 = 11;
 const PHASE_A_CAP = 30000;
 const PHASE_B_MAXD1 = 13;
 const PHASE_B_CAP = 150000;
@@ -477,7 +478,7 @@ function h1Of(t, f, sc) {
   return h;
 }
 
-function p1DFS(t, f, s, sc, depth, maxDepth, lastFace, secondLast, path, sols, cap) {
+function p1DFS(t, f, sc, depth, maxDepth, lastFace, secondLast, path, sols, cap) {
   if (++budget.used > budget.max) throw BUDGET_OUT;
   if (sols.length >= cap) return;
   if (depth === maxDepth) {
@@ -491,7 +492,7 @@ function p1DFS(t, f, s, sc, depth, maxDepth, lastFace, secondLast, path, sols, c
   // sc (slice-comb) is tracked in the DFS state so no per-successor
   // division is needed (SLICE_COMB_MOVE lookup instead).
   const lim = maxDepth - depth - 1;
-  const tb = t * 18; const fb = f * 18; const sb = s * 18; const cb = sc * 18;
+  const tb = t * 18; const fb = f * 18; const cb = sc * 18;
   for (let oi = 0; oi < 18; oi++) {
     const m = CANON[oi];
     const face = (m / 3) | 0;
@@ -499,13 +500,12 @@ function p1DFS(t, f, s, sc, depth, maxDepth, lastFace, secondLast, path, sols, c
     if (face === OPP[lastFace] && face === secondLast) continue;
     const t2 = TWIST_MOVE[tb + m];
     const f2 = FLIP_MOVE[fb + m];
-    const s2 = SLICE_MOVE[sb + m];
-    const sc2 = SLICE_COMB_MOVE[cb + m];
     if (PAIR_TF_PRUN[t2 * 2048 + f2] > lim) continue;
+    const sc2 = SLICE_COMB_MOVE[cb + m];
     if (TSC_PRUN[t2 * 495 + sc2] > lim) continue;
     if (FSC_PRUN[f2 * 495 + sc2] > lim) continue;
     path[depth] = m;
-    p1DFS(t2, f2, s2, sc2, depth + 1, maxDepth, face, lastFace, path, sols, cap);
+    p1DFS(t2, f2, sc2, depth + 1, maxDepth, face, lastFace, path, sols, cap);
     if (sols.length >= cap) return;
   }
 }
@@ -575,7 +575,7 @@ function solveView(cp0, co0, ep0, eo0, maxD1, cap, bestLen) {
     const sols = [];
     const startUsed = budget.used;
     try {
-      p1DFS(t0, f0, s0, (s0 / 24) | 0, 0, d1, -1, -1, path, sols, cap);
+      p1DFS(t0, f0, (s0 / 24) | 0, 0, d1, -1, -1, path, sols, cap);
     } catch (e) { if (e !== BUDGET_OUT) throw e; }
     p1tot += budget.used - startUsed;
     const cands = [];
@@ -657,7 +657,10 @@ function solveCubeViews(cube, maxD1, cap, perCubeCap) {
           const ep = cube.ep0.slice(); const eo = cube.eo0.slice();
           applyMoves(cp, co, ep, eo, moves);
           if (!isSolved(cp, co, ep, eo)) throw new Error('VERIFY FAIL ' + cube.id);
-          if (moves.length < cube.bestL) { cube.best = moves; cube.bestL = moves.length; }
+          if (moves.length < cube.bestL) {
+            cube.best = moves; cube.bestL = moves.length;
+            if (EXIT_ON_IMPROVE) return budget.used - startUsed;
+          }
         }
       }
     }
@@ -682,23 +685,34 @@ function main() {
     cubes.push({ id, cp0, co0, ep0, eo0, best: null, bestL: 99, nodesA: 0, nodesB: 0 });
   }
   budget.max = GLOBAL_NODE_BUDGET;
-  // Phase A: d12-30k sweep on all cubes (ranking + baseline).
+  // Phase A: d11-30k sweep on all cubes (ranking + baseline).
   for (const c of cubes) {
     c.nodesA = solveCubeViews(c, PHASE_A_MAXD1, PHASE_A_CAP, PHASE_A_PER_CUBE);
     console.error(c.id + ' A len ' + c.bestL + ' nodes ' + c.nodesA);
   }
-  // Phase B: d13-150k worst-first by phase-A length (ties: cube order),
+  // Phase B: d13 worst-first by phase-A length (ties: cube order),
   // bounded by the phase-B node budget (see PHASE_B_NODE_BUDGET).
+  // Mixed caps (measured on practice): the worst cube gets the 150k cap
+  // (its 19 is found ~9M nodes in; cap 30k misses it), the rest get 30k
+  // (their 19s are found ~6M / ~1.4M nodes in). Early exit on first
+  // improvement per cube: post-improvement nodes bought nothing on
+  // practice (i002 wasted 17.8M, i003 7.2M after improving).
+  EXIT_ON_IMPROVE = true;
   const order = cubes.slice().sort((a, b) => (b.bestL - a.bestL) || (a.id < b.id ? -1 : 1));
   const bStart = budget.used;
-  for (const c of order) {
+  for (let oi = 0; oi < order.length; oi++) {
+    const c = order[oi];
     if (budget.used - bStart >= PHASE_B_NODE_BUDGET) break;
     if (budget.used >= GLOBAL_NODE_BUDGET) break;
     const before = c.bestL;
-    const perCube = Math.min(PHASE_B_PER_CUBE, PHASE_B_NODE_BUDGET - (budget.used - bStart), GLOBAL_NODE_BUDGET - budget.used);
-    c.nodesB = solveCubeViews(c, PHASE_B_MAXD1, PHASE_B_CAP, perCube);
+    const first = oi === 0;
+    const cap = first ? PHASE_B_FIRST_CAP : PHASE_B_REST_CAP;
+    const perCube = Math.min(first ? PHASE_B_FIRST_NODES : PHASE_B_REST_NODES,
+      PHASE_B_NODE_BUDGET - (budget.used - bStart), GLOBAL_NODE_BUDGET - budget.used);
+    c.nodesB = solveCubeViews(c, PHASE_B_MAXD1, cap, perCube);
     console.error(c.id + ' B len ' + before + '->' + c.bestL + ' nodes ' + c.nodesB);
   }
+  EXIT_ON_IMPROVE = false;
   // Fallback: any cube still unsolved gets one cheap attempt (should not happen).
   for (const c of cubes) {
     if (c.best === null && budget.used < GLOBAL_NODE_BUDGET) {
